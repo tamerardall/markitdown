@@ -1,6 +1,7 @@
 import sys
 import io
 import re
+from dataclasses import dataclass
 from typing import BinaryIO, Any
 
 from .._base_converter import DocumentConverter, DocumentConverterResult
@@ -195,7 +196,9 @@ def _is_valid_bordered_table(table: Any, raw_rows: list[list[str | None]]) -> bo
 
 
 def _resolve_bordered_table(
-    table: Any, raw_rows: list[list[str | None]]
+    table: Any,
+    raw_rows: list[list[str | None]],
+    max_header_rows: int | None = None,
 ) -> list[list[str]]:
     """Resolve spanned cells via cell geometry and flatten multi-row headers."""
     num_rows = len(raw_rows)
@@ -235,7 +238,10 @@ def _resolve_bordered_table(
 
     # Detect multi-row headers where a spanned parent header subdivides into child columns.
     header_rows = 1
-    while header_rows < num_rows - 1:
+    header_limit = num_rows - 1
+    if max_header_rows is not None:
+        header_limit = min(header_limit, max_header_rows)
+    while header_rows < header_limit:
         parent_row = header_rows - 1
         span_groups: dict[tuple[int, int], list[int]] = {}
         for c in range(num_cols):
@@ -282,11 +288,39 @@ def _resolve_bordered_table(
     return resolved
 
 
-def _extract_bordered_tables_content(page: Any) -> str | None:
+@dataclass
+class _PdfTable:
+    """A resolved bordered table that may continue onto the next page."""
+
+    rows: list[list[str]]  # header first
+    body: list[list[str]]  # the same rows, reading only the first one as header
+    edges: list[float]  # x coordinates of the column boundaries
+
+
+# A page rendered as text and tables, in reading order.
+_PdfBlock = str | _PdfTable
+
+
+def _column_edges(table: Any) -> list[float]:
+    columns = getattr(table, "columns", None)
+    if not columns:
+        return []
+    return [float(c.bbox[0]) for c in columns] + [float(columns[-1].bbox[2])]
+
+
+def _same_columns(a: list[float], b: list[float]) -> bool:
+    return bool(a) and len(a) == len(b) and all(abs(x - y) <= 3 for x, y in zip(a, b))
+
+
+def _extract_bordered_blocks(
+    page: Any, continuation: _PdfTable | None = None
+) -> list[_PdfBlock] | None:
     """Extract pages containing explicit bordered tables via pdfplumber geometry.
 
     Preserves spanned headers/cells, wrapped multi-line cell text, separate tables
-    on the same page, and surrounding non-table text in reading order.
+    on the same page, and surrounding non-table text in reading order. The topmost
+    table is accepted even with a single row when its columns match
+    ``continuation``, the table left open by the previous page.
     """
     if not hasattr(page, "find_tables"):
         return None
@@ -295,33 +329,42 @@ def _extract_bordered_tables_content(page: Any) -> str | None:
     if not isinstance(found_tables, (list, tuple)) or not found_tables:
         return None
 
-    valid_tables: list[tuple[Any, list[list[str]]]] = []
-    for table in found_tables:
+    found_tables = sorted(found_tables, key=lambda t: (t.bbox[1], t.bbox[0]))
+
+    valid_tables: list[tuple[Any, _PdfTable]] = []
+    for index, table in enumerate(found_tables):
         raw_rows = table.extract()
-        if not raw_rows or not _is_valid_bordered_table(table, raw_rows):
+        if not raw_rows:
             continue
-        resolved = _resolve_bordered_table(table, raw_rows)
-        if len(resolved) >= 2:
-            valid_tables.append((table, resolved))
+        edges = _column_edges(table)
+        continues = (
+            index == 0
+            and continuation is not None
+            and _same_columns(continuation.edges, edges)
+            and all(len(row) == len(edges) - 1 for row in raw_rows)
+        )
+        if not continues and not _is_valid_bordered_table(table, raw_rows):
+            continue
+        rows = _resolve_bordered_table(table, raw_rows)
+        if len(rows) >= 2 or (continues and rows):
+            body = _resolve_bordered_table(table, raw_rows, max_header_rows=1)
+            valid_tables.append((table, _PdfTable(rows, body, edges)))
 
     if not valid_tables:
         return None
 
-    valid_tables.sort(key=lambda item: (item[0].bbox[1], item[0].bbox[0]))
-
-    result_lines = PdfTextParts(separator="\n")
+    blocks: list[_PdfBlock] = []
     page_height = float(getattr(page, "height", 0) or 0)
     page_width = float(getattr(page, "width", 0) or 0)
     cursor_y = 0.0
-    prev_was_table = False
 
-    def append_non_table_band(top_y: float, bottom_y: float) -> bool:
+    def append_non_table_band(top_y: float, bottom_y: float) -> None:
         if bottom_y - top_y <= 2.0 or page_width <= 0 or page_height <= 0:
-            return False
+            return
         clamped_top = max(0.0, top_y)
         clamped_bottom = min(page_height, bottom_y)
         if clamped_bottom - clamped_top <= 2.0:
-            return False
+            return
         cropped = page.crop((0.0, clamped_top, page_width, clamped_bottom))
         band_text = _extract_form_content_from_words(
             cropped, _check_bordered_tables=False
@@ -330,23 +373,155 @@ def _extract_bordered_tables_content(page: Any) -> str | None:
             raw_text = cropped.extract_text()
             band_text = raw_text.strip() if raw_text else ""
         if band_text and band_text.strip():
-            result_lines.append(band_text.strip())
-            return True
-        return False
+            blocks.append(band_text.strip())
 
     for table, resolved in valid_tables:
-        t_top = float(table.bbox[1])
-        t_bottom = float(table.bbox[3])
-        had_prose = append_non_table_band(cursor_y, t_top)
-        if prev_was_table and not had_prose:
-            # Separate adjacent tables with a blank line so Markdown parsers don't merge them.
-            result_lines.append("")
-        _format_aligned_markdown_table(resolved, result_lines)
-        cursor_y = max(cursor_y, t_bottom)
-        prev_was_table = True
+        append_non_table_band(cursor_y, float(table.bbox[1]))
+        blocks.append(resolved)
+        cursor_y = max(cursor_y, float(table.bbox[3]))
 
     append_non_table_band(cursor_y, page_height)
+    return blocks
+
+
+def _render_pdf_blocks(blocks: list[_PdfBlock]) -> str:
+    result_lines = PdfTextParts(separator="\n")
+    prev_was_table = False
+    for block in blocks:
+        if isinstance(block, str):
+            result_lines.append(block)
+            prev_was_table = False
+            continue
+        if prev_was_table:
+            # Separate adjacent tables with a blank line so Markdown parsers don't merge them.
+            result_lines.append("")
+        _format_aligned_markdown_table(block.rows, result_lines)
+        prev_was_table = True
     return result_lines.join()
+
+
+class _BorderedPage(str):
+    """The Markdown of one page, with the blocks it was rendered from."""
+
+    blocks: list[_PdfBlock]
+
+
+def _furniture_key(line: str) -> str:
+    """Compare running headers and footers regardless of spacing and page numbers."""
+    return re.sub(r"\d+", "#", "".join(line.split()))
+
+
+def _margin_lines(page: Any) -> tuple[set[str], set[str]]:
+    """Return the text lines in the top and bottom tenth of a page."""
+    top: set[str] = set()
+    bottom: set[str] = set()
+    height = float(page.height)
+    for line in page.extract_text_lines(return_chars=False):
+        if line["bottom"] <= height * 0.1:
+            top.add(_furniture_key(line["text"]))
+        elif line["top"] >= height * 0.9:
+            bottom.add(_furniture_key(line["text"]))
+    return top, bottom
+
+
+def _is_furniture(blocks: list[_PdfBlock], repeated: set[str]) -> bool:
+    return all(
+        isinstance(block, str)
+        and all(
+            _furniture_key(line) in repeated
+            for line in block.splitlines()
+            if line.strip()
+        )
+        for block in blocks
+    )
+
+
+class _PdfPageJoiner:
+    """Join bordered tables split across pages before writing them out.
+
+    Pages are held back only while their last table may still continue. Running
+    headers and footers found between the two halves are kept, after the table.
+    """
+
+    def __init__(self, output: PdfTextParts) -> None:
+        self.output = output
+        self._clear()
+
+    def _clear(self) -> None:
+        self.head: list[_PdfBlock] = []  # up to and including the open table
+        self.deferred: list[_PdfBlock] = []  # furniture skipped by a merge
+        self.tail: list[_PdfBlock] = []  # text after the open table
+        self.margins: tuple[set[str], set[str]] = (set(), set())
+        self.size = 0
+
+    @property
+    def open_table(self) -> _PdfTable | None:
+        return self.head[-1] if self.head else None  # type: ignore[return-value]
+
+    def add(self, blocks: list[_PdfBlock], page: Any) -> None:
+        tables = [i for i, b in enumerate(blocks) if isinstance(b, _PdfTable)]
+        first, last = tables[0], tables[-1]
+        margins = _margin_lines(page)
+        table = self.open_table
+        leading = blocks[:first]
+        merge = (
+            table is not None
+            and _same_columns(table.edges, blocks[first].edges)  # type: ignore[union-attr]
+            and _is_furniture(self.tail, self.margins[1] & margins[1])
+            and _is_furniture(leading, self.margins[0] & margins[0])
+        )
+
+        if not merge:
+            self.flush()
+            self.head, self.tail = blocks[: last + 1], blocks[last + 1 :]
+            self._grow(self.open_table.rows)  # type: ignore[union-attr]
+        else:
+            part = blocks[first]
+            assert table is not None and isinstance(part, _PdfTable)
+            if part.rows[0] == table.rows[0]:
+                rows = part.rows[1:]  # repeated header
+            else:
+                rows = part.body
+            self._grow(rows)
+            table.rows.extend(rows)
+            skipped = self.tail + leading
+            if last == first:
+                self.deferred += skipped
+                self.tail = blocks[first + 1 :]
+            else:
+                between = self.deferred + skipped
+                if between:
+                    between.insert(0, "")
+                self.head += between + blocks[first + 1 : last + 1]
+                self.deferred = []
+                self.tail = blocks[last + 1 :]
+        self.margins = margins
+
+    def _grow(self, rows: list[list[str]]) -> None:
+        # Enforce the output budget on rows that are held back.
+        self.size += sum(len(cell) + 1 for row in rows for cell in row)
+        self.output.check_addition(self.size)
+
+    def flush(self) -> None:
+        if self.head:
+            blocks = list(self.head)
+            if self.deferred:
+                blocks += ["", *self.deferred]
+            blocks += self.tail
+            markdown = _render_pdf_blocks(blocks)
+            if markdown.strip():
+                self.output.append(markdown)
+        self._clear()
+
+
+def _extract_bordered_tables_content(page: Any) -> str | None:
+    """Render a single page that has bordered tables, or return None."""
+    blocks = _extract_bordered_blocks(page)
+    if blocks is None:
+        return None
+    markdown = _BorderedPage(_render_pdf_blocks(blocks))
+    markdown.blocks = blocks
+    return markdown
 
 
 def _extract_form_content_from_words(
@@ -804,9 +979,23 @@ class PdfConverter(DocumentConverter):
                 markdown_chunks = PdfTextParts()
                 form_page_count = 0
                 with open_pdf(pdf_bytes) as pdf:
+                    joiner = _PdfPageJoiner(markdown_chunks)
                     for page in pdf.pages:
                         try:
                             page_content = _extract_form_content_from_words(page)
+                            blocks = getattr(page_content, "blocks", None)
+                            if joiner.open_table is not None:
+                                # Look again, now that a short continuation
+                                # of the open table can be recognized.
+                                blocks = (
+                                    _extract_bordered_blocks(page, joiner.open_table)
+                                    or blocks
+                                )
+                            if blocks is not None:
+                                form_page_count += 1
+                                joiner.add(blocks, page)
+                                continue
+                            joiner.flush()
                             if page_content is not None:
                                 form_page_count += 1
                                 if page_content.strip():
@@ -817,6 +1006,7 @@ class PdfConverter(DocumentConverter):
                                     markdown_chunks.append(text.strip())
                         finally:
                             page.close()
+                    joiner.flush()
 
                 # Retain pdfminer's prose spacing, with the same character budget.
                 if form_page_count == 0:

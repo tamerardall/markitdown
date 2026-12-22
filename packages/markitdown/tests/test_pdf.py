@@ -1065,6 +1065,7 @@ def _build_bordered_tables_pdf(
     prose: list[tuple[float, float, str]] | None = None,
     page_width: float = 595.0,
     page_height: float = 842.0,
+    extra_pages: list[tuple[list[dict], list]] | None = None,
 ) -> bytes:
     """Build a minimal valid PDF with explicit grid lines and cell text.
 
@@ -1075,6 +1076,8 @@ def _build_bordered_tables_pdf(
         row_heights: list[float]
         cells: dict[(row, col), str | list[str]]  # cell text (str or wrapped lines)
         spans: list[(r0, c0, r1, c1)]             # inclusive merged-cell ranges
+
+    ``extra_pages`` holds the (tables, prose) of the second and later pages.
     """
 
     def pdf_y(top_y: float) -> float:
@@ -1083,75 +1086,83 @@ def _build_bordered_tables_pdf(
     def escape_pdf_text(text: str) -> str:
         return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
-    ops: list[str] = ["0.5 w"]
+    streams = []
+    for tables, prose in [(tables, prose), *(extra_pages or [])]:
+        ops: list[str] = ["0.5 w"]
 
-    for x, top, text in prose or []:
-        ops.append(
-            f"BT /F1 9 Tf {x:.2f} {pdf_y(top):.2f} Td ({escape_pdf_text(text)}) Tj ET"
-        )
+        for x, top, text in prose or []:
+            ops.append(
+                f"BT /F1 9 Tf {x:.2f} {pdf_y(top):.2f} Td ({escape_pdf_text(text)}) Tj ET"
+            )
 
-    for tbl in tables:
-        x0 = tbl["x"]
-        top0 = tbl["top"]
-        col_widths = tbl["col_widths"]
-        row_heights = tbl["row_heights"]
-        spans = tbl.get("spans", [])
-        cells = tbl.get("cells", {})
+        for tbl in tables:
+            x0 = tbl["x"]
+            top0 = tbl["top"]
+            col_widths = tbl["col_widths"]
+            row_heights = tbl["row_heights"]
+            spans = tbl.get("spans", [])
+            cells = tbl.get("cells", {})
 
-        xs = [x0]
-        for w in col_widths:
-            xs.append(xs[-1] + w)
-        ys = [top0]
-        for h in row_heights:
-            ys.append(ys[-1] + h)
+            xs = [x0]
+            for w in col_widths:
+                xs.append(xs[-1] + w)
+            ys = [top0]
+            for h in row_heights:
+                ys.append(ys[-1] + h)
 
-        num_rows = len(row_heights)
-        num_cols = len(col_widths)
+            num_rows = len(row_heights)
+            num_cols = len(col_widths)
 
-        # Draw horizontal grid segments, skipping interior lines inside rowspans
-        for r in range(num_rows + 1):
-            for c in range(num_cols):
-                interior = any(
-                    r0 < r <= r1 and c0 <= c <= c1 for r0, c0, r1, c1 in spans
-                )
-                if not interior:
-                    y = pdf_y(ys[r])
-                    ops.append(f"{xs[c]:.2f} {y:.2f} m {xs[c + 1]:.2f} {y:.2f} l S")
-
-        # Draw vertical grid segments, skipping interior lines inside colspans
-        for c in range(num_cols + 1):
-            for r in range(num_rows):
-                interior = any(
-                    c0 < c <= c1 and r0 <= r <= r1 for r0, c0, r1, c1 in spans
-                )
-                if not interior:
-                    ops.append(
-                        f"{xs[c]:.2f} {pdf_y(ys[r]):.2f} m "
-                        f"{xs[c]:.2f} {pdf_y(ys[r + 1]):.2f} l S"
+            # Draw horizontal grid segments, skipping interior lines inside rowspans
+            for r in range(num_rows + 1):
+                for c in range(num_cols):
+                    interior = any(
+                        r0 < r <= r1 and c0 <= c <= c1 for r0, c0, r1, c1 in spans
                     )
+                    if not interior:
+                        y = pdf_y(ys[r])
+                        ops.append(f"{xs[c]:.2f} {y:.2f} m {xs[c + 1]:.2f} {y:.2f} l S")
 
-        # Draw cell text
-        for (r, c), value in cells.items():
-            lines = [value] if isinstance(value, str) else list(value)
-            cell_x = xs[c] + 3.0
-            for idx, line in enumerate(lines):
-                line_top = ys[r] + 10.0 + idx * 10.0
-                ops.append(
-                    f"BT /F1 8 Tf {cell_x:.2f} {pdf_y(line_top):.2f} Td "
-                    f"({escape_pdf_text(line)}) Tj ET"
-                )
+            # Draw vertical grid segments, skipping interior lines inside colspans
+            for c in range(num_cols + 1):
+                for r in range(num_rows):
+                    interior = any(
+                        c0 < c <= c1 and r0 <= r <= r1 for r0, c0, r1, c1 in spans
+                    )
+                    if not interior:
+                        ops.append(
+                            f"{xs[c]:.2f} {pdf_y(ys[r]):.2f} m "
+                            f"{xs[c]:.2f} {pdf_y(ys[r + 1]):.2f} l S"
+                        )
 
-    stream_data = zlib.compress("\n".join(ops).encode("latin-1"))
+            # Draw cell text
+            for (r, c), value in cells.items():
+                lines = [value] if isinstance(value, str) else list(value)
+                cell_x = xs[c] + 3.0
+                for idx, line in enumerate(lines):
+                    line_top = ys[r] + 10.0 + idx * 10.0
+                    ops.append(
+                        f"BT /F1 8 Tf {cell_x:.2f} {pdf_y(line_top):.2f} Td "
+                        f"({escape_pdf_text(line)}) Tj ET"
+                    )
+        streams.append(zlib.compress("\n".join(ops).encode("latin-1")))
+
+    kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(len(streams)))
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {len(streams)} >>".encode(),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-        f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width:.0f} {page_height:.0f}] "
-        f"/Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".encode(),
-        f"<< /Filter /FlateDecode /Length {len(stream_data)} >>\nstream\n".encode()
-        + stream_data
-        + b"\nendstream",
     ]
+    for i, stream_data in enumerate(streams):
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width:.0f} {page_height:.0f}] "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {5 + 2 * i} 0 R >>".encode()
+        )
+        objects.append(
+            f"<< /Filter /FlateDecode /Length {len(stream_data)} >>\nstream\n".encode()
+            + stream_data
+            + b"\nendstream"
+        )
     output = bytearray(b"%PDF-1.4\n")
     offsets = [0]
     for number, obj in enumerate(objects, 1):
@@ -1367,6 +1378,100 @@ class TestPdfBorderedTables:
                 io.BytesIO(pdf_data),
                 stream_info=StreamInfo(extension=".pdf"),
                 pdf_limits=PdfLimits(max_output_chars=50),
+            )
+
+
+def _part(rows, top=60.0, col_widths=(80.0, 80.0, 80.0), x=50.0):
+    """A bordered table holding ``rows``, as one page's share of a longer table."""
+    return {
+        "x": x,
+        "top": top,
+        "col_widths": list(col_widths),
+        "row_heights": [18.0] * len(rows),
+        "cells": {
+            (r, c): value
+            for r, row in enumerate(rows)
+            for c, value in enumerate(row)
+            if value
+        },
+    }
+
+
+def _convert_pages(*pages, **kwargs):
+    """Convert a PDF given as one (tables, prose) pair per page."""
+    (tables, prose), *extra_pages = pages
+    data = _build_bordered_tables_pdf(tables, prose, extra_pages=extra_pages)
+    return (
+        MarkItDown()
+        .convert_stream(
+            io.BytesIO(data), stream_info=StreamInfo(extension=".pdf"), **kwargs
+        )
+        .markdown
+    )
+
+
+class TestPdfTablesAcrossPages:
+    """A bordered table split by a page break comes out as one table."""
+
+    HEADER = ["Item", "Count", "Price"]
+    FIRST = [HEADER, ["A", "1", "10"], ["B", "2", "20"]]
+    REST = [["C", "3", "30"], ["D", "4", "40"]]
+
+    @pytest.mark.parametrize("repeat_header", [True, False])
+    def test_split_table_is_joined(self, repeat_header):
+        rest = [self.HEADER, *self.REST] if repeat_header else self.REST
+        md = _convert_pages(([_part(self.FIRST)], []), ([_part(rest)], []))
+        assert extract_markdown_tables(md) == [[*self.FIRST, *self.REST]]
+
+    def test_single_row_continuation(self):
+        md = _convert_pages(([_part(self.FIRST)], []), ([_part(self.REST[:1])], []))
+        assert extract_markdown_tables(md) == [[*self.FIRST, self.REST[0]]]
+
+    def test_three_pages_with_running_header_and_footer(self):
+        def furniture(page):
+            return [(50.0, 30.0, "ACME Annual Report"), (290.0, 820.0, str(page))]
+
+        md = _convert_pages(
+            ([_part(self.FIRST)], furniture(1)),
+            ([_part(self.REST)], furniture(2)),
+            (
+                [_part([["E", "5", "50"], ["F", "6", "60"]])],
+                [*furniture(3), (50.0, 140.0, "Closing remark")],
+            ),
+        )
+        tables = extract_markdown_tables(md)
+        assert len(tables) == 1
+        assert [row[0] for row in tables[0]] == ["Item", *"ABCDEF"]
+        # Nothing is lost: the furniture that stood between the parts follows.
+        assert md.count("ACME Annual Report") == 3
+        assert md.index("| F") < md.index("Closing remark")
+
+    @pytest.mark.parametrize(
+        "second_page",
+        [
+            ([_part(REST, col_widths=(120.0, 60.0, 60.0))], []),
+            ([_part(REST)], [(50.0, 35.0, "A new section starts here")]),
+            ([_part(REST, top=140.0)], [(50.0, 100.0, "Another table")]),
+        ],
+        ids=["other-columns", "heading-in-margin", "text-before"],
+    )
+    def test_unrelated_tables_stay_separate(self, second_page):
+        md = _convert_pages(([_part(self.FIRST)], []), second_page)
+        assert len(extract_markdown_tables(md)) == 2
+
+    def test_text_after_table_ends_it(self):
+        md = _convert_pages(
+            ([_part(self.FIRST)], [(50.0, 200.0, "Totals are provisional")]),
+            ([_part(self.REST)], []),
+        )
+        assert len(extract_markdown_tables(md)) == 2
+
+    def test_held_rows_respect_output_limit(self):
+        with pytest.raises(ResourceLimitExceeded, match="output character"):
+            _convert_pages(
+                ([_part(self.FIRST)], []),
+                ([_part(self.REST)], []),
+                pdf_limits=PdfLimits(max_output_chars=20),
             )
 
 
