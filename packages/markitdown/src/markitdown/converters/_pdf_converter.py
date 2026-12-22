@@ -412,14 +412,14 @@ def _furniture_key(line: str) -> str:
 
 
 def _margin_lines(page: Any) -> tuple[set[str], set[str]]:
-    """Return the text lines in the top and bottom tenth of a page."""
+    """Return the text lines in the top and bottom margins of a page."""
     top: set[str] = set()
     bottom: set[str] = set()
     height = float(page.height)
     for line in page.extract_text_lines(return_chars=False):
         if line["bottom"] <= height * 0.1:
             top.add(_furniture_key(line["text"]))
-        elif line["top"] >= height * 0.9:
+        elif line["top"] >= height * 0.88:  # page numbers often sit at 89%
             bottom.add(_furniture_key(line["text"]))
     return top, bottom
 

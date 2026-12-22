@@ -1427,6 +1427,13 @@ class TestPdfTablesAcrossPages:
         md = _convert_pages(([_part(self.FIRST)], []), ([_part(self.REST[:1])], []))
         assert extract_markdown_tables(md) == [[*self.FIRST, self.REST[0]]]
 
+    def test_page_number_just_above_the_bottom_tenth(self):
+        md = _convert_pages(
+            ([_part(self.FIRST)], [(290.0, 760.0, "1")]),
+            ([_part(self.REST)], [(290.0, 760.0, "2")]),
+        )
+        assert len(extract_markdown_tables(md)) == 1
+
     def test_three_pages_with_running_header_and_footer(self):
         def furniture(page):
             return [(50.0, 30.0, "ACME Annual Report"), (290.0, 820.0, str(page))]
