@@ -199,6 +199,7 @@ def _resolve_bordered_table(
     table: Any,
     raw_rows: list[list[str | None]],
     max_header_rows: int | None = None,
+    repeat_across: bool = True,
 ) -> list[list[str]]:
     """Resolve spanned cells via cell geometry and flatten multi-row headers."""
     num_rows = len(raw_rows)
@@ -270,7 +271,7 @@ def _resolve_bordered_table(
         seen_owners: set[tuple[int, int]] = set()
         for r in range(header_rows):
             owner = owners[r][c]
-            if owner in seen_owners:
+            if owner in seen_owners or not (repeat_across or owner[1] == c):
                 continue
             seen_owners.add(owner)
             val = texts[owner[0]][owner[1]]
@@ -281,7 +282,10 @@ def _resolve_bordered_table(
     # Build body rows with spanned values propagated to every covered grid slot.
     resolved: list[list[str]] = [header]
     for r in range(header_rows, num_rows):
-        row_values = [texts[owners[r][c][0]][owners[r][c][1]] for c in range(num_cols)]
+        row_values = [
+            texts[oc[0]][oc[1]] if repeat_across or oc[1] == c else ""
+            for c, oc in enumerate(owners[r])
+        ]
         if any(cell.strip() for cell in row_values):
             resolved.append(row_values)
 
@@ -295,6 +299,8 @@ class _PdfTable:
     rows: list[list[str]]  # header first
     body: list[list[str]]  # the same rows, reading only the first one as header
     edges: list[float]  # x coordinates of the column boundaries
+    plain_rows: list[list[str]]  # rows, with spanned text kept in one column only
+    plain_body: list[list[str]]
 
 
 # A page rendered as text and tables, in reading order.
@@ -308,8 +314,50 @@ def _column_edges(table: Any) -> list[float]:
     return [float(c.bbox[0]) for c in columns] + [float(columns[-1].bbox[2])]
 
 
-def _same_columns(a: list[float], b: list[float]) -> bool:
-    return bool(a) and len(a) == len(b) and all(abs(x - y) <= 3 for x, y in zip(a, b))
+def _match_columns(a: list[float], b: list[float]) -> list[int] | None:
+    """Line up the columns of two parts of a table.
+
+    Parts of one table are often laid out a few points apart, and one part may
+    subdivide a column of the other. Return, for each boundary of the part with
+    fewer columns, the matching boundary of the other one, or None.
+    """
+    coarse, fine = sorted((a, b), key=len)
+    if (
+        len(coarse) < 3
+        or abs(coarse[0] - fine[0]) > 8
+        or abs(coarse[-1] - fine[-1]) > 8
+    ):
+        return None
+    matches = [0]
+    for x in coarse[1:-1]:
+        candidates = range(matches[-1] + 1, len(fine) - 1)
+        best = min(candidates, key=lambda i: abs(fine[i] - x), default=None)
+        if best is None or abs(fine[best] - x) > 12:
+            return None
+        matches.append(best)
+    matches.append(len(fine) - 1)
+    return matches
+
+
+def _collapse_columns(rows: list[list[str]], matches: list[int]) -> list[list[str]]:
+    return [
+        [" ".join(filter(None, row[i:j])) for i, j in zip(matches, matches[1:])]
+        for row in rows
+    ]
+
+
+def _find_tables(page: Any) -> Any:
+    """Find tables, closing those left open at the top or bottom by a page break."""
+    edges = getattr(page, "edges", None)
+    vertical = [
+        e
+        for e in (edges if isinstance(edges, list) else [])
+        if e["orientation"] == "v" and e["bottom"] - e["top"] > 3
+    ]
+    if not vertical:
+        return page.find_tables()
+    ends = [min(e["top"] for e in vertical), max(e["bottom"] for e in vertical)]
+    return page.find_tables({"explicit_horizontal_lines": ends})
 
 
 def _extract_bordered_blocks(
@@ -325,7 +373,7 @@ def _extract_bordered_blocks(
     if not hasattr(page, "find_tables"):
         return None
 
-    found_tables = page.find_tables()
+    found_tables = _find_tables(page)
     if not isinstance(found_tables, (list, tuple)) or not found_tables:
         return None
 
@@ -340,7 +388,7 @@ def _extract_bordered_blocks(
         continues = (
             index == 0
             and continuation is not None
-            and _same_columns(continuation.edges, edges)
+            and _match_columns(continuation.edges, edges) is not None
             and all(len(row) == len(edges) - 1 for row in raw_rows)
         )
         if not continues and not _is_valid_bordered_table(table, raw_rows):
@@ -348,7 +396,13 @@ def _extract_bordered_blocks(
         rows = _resolve_bordered_table(table, raw_rows)
         if len(rows) >= 2 or (continues and rows):
             body = _resolve_bordered_table(table, raw_rows, max_header_rows=1)
-            valid_tables.append((table, _PdfTable(rows, body, edges)))
+            plain = _resolve_bordered_table(table, raw_rows, repeat_across=False)
+            plain_body = _resolve_bordered_table(
+                table, raw_rows, max_header_rows=1, repeat_across=False
+            )
+            valid_tables.append(
+                (table, _PdfTable(rows, body, edges, plain, plain_body))
+            )
 
     if not valid_tables:
         return None
@@ -464,9 +518,13 @@ class _PdfPageJoiner:
         margins = _margin_lines(page)
         table = self.open_table
         leading = blocks[:first]
+        matches = (
+            None
+            if table is None
+            else _match_columns(table.edges, blocks[first].edges)  # type: ignore[union-attr]
+        )
         merge = (
-            table is not None
-            and _same_columns(table.edges, blocks[first].edges)  # type: ignore[union-attr]
+            matches is not None
             and _is_furniture(self.tail, self.margins[1] & margins[1])
             and _is_furniture(leading, self.margins[0] & margins[0])
         )
@@ -478,12 +536,27 @@ class _PdfPageJoiner:
         else:
             part = blocks[first]
             assert table is not None and isinstance(part, _PdfTable)
-            if part.rows[0] == table.rows[0]:
-                rows = part.rows[1:]  # repeated header
+            assert matches is not None
+            header, body = part.rows, part.body
+            open_header = table.rows[0]
+            if len(part.edges) != len(table.edges):
+                # Keep the coarser columns, joining the text of the finer ones.
+                if len(table.edges) > len(part.edges):
+                    table.rows = _collapse_columns(table.plain_rows, matches)
+                    table.plain_rows = list(table.rows)
+                    table.edges = part.edges
+                    header, body = part.plain_rows, part.plain_body
+                else:
+                    header = _collapse_columns(part.plain_rows, matches)
+                    body = _collapse_columns(part.plain_body, matches)
+                open_header = table.plain_rows[0]
+            if header[0] == open_header:
+                rows = header[1:]  # repeated header
             else:
-                rows = part.body
+                rows = body
             self._grow(rows)
             table.rows.extend(rows)
+            table.plain_rows.extend(rows)
             skipped = self.tail + leading
             if last == first:
                 self.deferred += skipped

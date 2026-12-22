@@ -1119,7 +1119,10 @@ def _build_bordered_tables_pdf(
                     interior = any(
                         r0 < r <= r1 and c0 <= c <= c1 for r0, c0, r1, c1 in spans
                     )
-                    if not interior:
+                    unruled = (r == 0 and tbl.get("open_top")) or (
+                        r == num_rows and tbl.get("open_bottom")
+                    )
+                    if not (interior or unruled):
                         y = pdf_y(ys[r])
                         ops.append(f"{xs[c]:.2f} {y:.2f} m {xs[c + 1]:.2f} {y:.2f} l S")
 
@@ -1457,14 +1460,40 @@ class TestPdfTablesAcrossPages:
         "second_page",
         [
             ([_part(REST, col_widths=(120.0, 60.0, 60.0))], []),
+            ([_part(REST, x=80.0)], []),
             ([_part(REST)], [(50.0, 35.0, "A new section starts here")]),
             ([_part(REST, top=140.0)], [(50.0, 100.0, "Another table")]),
         ],
-        ids=["other-columns", "heading-in-margin", "text-before"],
+        ids=["other-columns", "other-position", "heading-in-margin", "text-before"],
     )
     def test_unrelated_tables_stay_separate(self, second_page):
         md = _convert_pages(([_part(self.FIRST)], []), second_page)
         assert len(extract_markdown_tables(md)) == 2
+
+    def test_rows_without_a_rule_at_the_page_break(self):
+        md = _convert_pages(
+            ([{**_part(self.FIRST), "open_bottom": True}], []),
+            ([{**_part(self.REST), "open_top": True}], []),
+        )
+        assert extract_markdown_tables(md) == [[*self.FIRST, *self.REST]]
+
+    def test_columns_shifted_by_a_few_points(self):
+        md = _convert_pages(
+            ([_part(self.FIRST)], []),
+            ([_part(self.REST, col_widths=(86.0, 74.0, 80.0))], []),
+        )
+        assert extract_markdown_tables(md) == [[*self.FIRST, *self.REST]]
+
+    @pytest.mark.parametrize("finer_first", [True, False])
+    def test_subdivided_column_is_joined(self, finer_first):
+        widths = (40.0, 40.0, 80.0, 80.0)
+        rows = [["x", "C", "3", "30"], ["y", "D", "4", "40"]]
+        finer = ([_part(rows, col_widths=widths)], [])
+        coarser = ([_part(self.FIRST)], [])
+        pages = (finer, coarser) if finer_first else (coarser, finer)
+        (table,) = extract_markdown_tables(_convert_pages(*pages))
+        assert all(len(row) == 3 for row in table)
+        assert ["x C", "3", "30"] in table and ["A", "1", "10"] in table
 
     def test_text_after_table_ends_it(self):
         md = _convert_pages(
